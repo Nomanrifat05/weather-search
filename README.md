@@ -1,3 +1,402 @@
+
+# XV6 Assignment — Step-by-step implementation guide
+
+Date: 2025-10-11
+
+This document walks through, step-by-step, how to implement the assignment tasks described in the attached assignment text: Task 1 (history syscall) and Task 2 (scheduler + getpinfo). For each step I show the purpose, the files to edit, and the exact code to add or change (before/after style) so you can reproduce or review the work.
+
+This guide assumes a working xv6-riscv tree and that you're comfortable editing C files and running `make` / `make qemu`.
+
+---
+
+Table of contents
+- Overview of the plan
+- Step 0: Prepare structs & syscall numbers
+- Step 1: Add NSYSCALLS and syscall names
+- Step 2: Instrument syscall counting and timing in kernel/syscall.c
+- Step 3: Add per-syscall locks and initialization
+- Step 4: Implement `sys_history()` and `user/history.c`
+- Step 5: Add per-process burst accounting fields and update them in `proc.c`
+- Step 6: Modify scheduler to use denom = 2*c_i + 3
+- Step 7: Implement `sys_getpinfo()` and `user/getpinfo.c`
+- Step 8: Make prints readable (optional): buffer user printf and serialize console writes
+- Step 9: Build and test
+- Appendix: full file list of changes
+
+---
+
+Overview of the plan
+- Introduce a central `NSYSCALLS` macro in `kernel/syscall.h` to size all syscall-related arrays.
+- Add arrays to track syscall counts and accumulated ticks, and a `syscall_names[]` table.
+- Add per-syscall locks to avoid races on updates.
+- In the syscall dispatch, measure ticks before/after calling the handler and update the count/time under the specific lock.
+- Provide a kernel syscall `sys_history(int num, struct syscall_stat *out)` that fills user buffer using copyout. Also provide a `history` user program to call it and print.
+- Add per-process bookkeeping (total_burst_ticks, burst_count, burst_start/time_slices) so the scheduler can compute average burst c_i.
+- Modify scheduler to select the runnable process minimizing denom = 2*c_i + 3.
+- Implement `getpinfo` syscall to return `struct pstat` array and a `getpinfo` user program to print it.
+
+Step 0: Prepare structs & syscall numbers
+----------------------------------------
+Files: `kernel/defs.h`, `kernel/syscall.h`.
+
+1) In `kernel/defs.h` (or an appropriate header), ensure the user-visible struct definitions exist. Add or confirm:
+
+```c
+// kernel/defs.h (or kernel/syscall.h if you prefer)
+struct syscall_stat {
+  char name[16];
+  int count;
+  int time; // accumulated ticks
+};
+
+struct pstat {
+  int pid;
+  int state; // numeric state code (e.g., from proc->state)
+  int time_slices; // number of time slices scheduled
+};
+```
+
+2) In `kernel/syscall.h`, add the syscall number defines for `SYS_history` and `SYS_getpinfo` (pick unused numbers) and add `NSYSCALLS`:
+
+```c
+#define SYS_history 22
+#define SYS_getpinfo 23
+#define NSYSCALLS (SYS_getpinfo + 1)
+```
+
+Make sure `NSYSCALLS` appears after the last syscall number so it stays in sync.
+
+Step 1: Add NSYSCALLS and syscall names
+--------------------------------------
+File: `kernel/syscall.c` (and possibly `kernel/syscall.h` for the macro). We'll add arrays sized by `NSYSCALLS`.
+
+Add near the top of `kernel/syscall.c`:
+
+```c
+#include "kernel/syscall.h" // for NSYSCALLS
+
+// instrumentation arrays
+int syscall_count[NSYSCALLS];
+int syscall_time[NSYSCALLS];
+char *syscall_names[NSYSCALLS] = {
+  [SYS_fork] = "fork",
+  [SYS_exit] = "exit",
+  // ... other names ...
+  [SYS_write] = "write",
+  [SYS_history] = "history",
+  [SYS_getpinfo] = "getpinfo",
+};
+```
+
+Step 2: Instrument syscall counting and timing in `kernel/syscall.c`
+-------------------------------------------------------------------
+We measure ticks before and after the called syscall and add them to `syscall_time[]`, increment `syscall_count[]`.
+
+Find the function `syscall()` which gets `num = p->trapframe->a7` and dispatches. Modify it roughly as:
+
+```c
+// before calling the handler
+int num = p->trapframe->a7;
+if (num > 0 && num < NSYSCALLS && syscalls[num]) {
+  uint start;
+  acquire(&tickslock);
+  start = ticks;
+  release(&tickslock);
+
+  int ret = syscalls[num]();
+
+  uint end;
+  acquire(&tickslock);
+  end = ticks;
+  release(&tickslock);
+
+  // update counters under lock (step 3 will show per-syscall lock)
+  acquire(&syscall_locks[num]);
+  syscall_count[num]++;
+  syscall_time[num] += end - start;
+  release(&syscall_locks[num]);
+
+  p->trapframe->a0 = ret;
+} else {
+  // bad syscall
+}
+```
+
+Step 3: Add per-syscall locks and initialization
+------------------------------------------------
+File: `kernel/syscall.c` and `kernel/main.c` (to call init).
+
+Add at top of `kernel/syscall.c`:
+
+```c
+struct spinlock syscall_locks[NSYSCALLS];
+
+void
+syscallinit(void)
+{
+  for (int i = 0; i < NSYSCALLS; i++) {
+    initlock(&syscall_locks[i], "syscall_lock");
+    syscall_count[i] = 0;
+    syscall_time[i] = 0;
+  }
+}
+```
+
+Call `syscallinit()` from `main()` in `kernel/main.c` during kernel init (after procinit or similar):
+
+```c
+int
+main(void)
+{
+  // existing init
+  procinit();
+  syscallinit();
+  // rest
+}
+```
+
+Step 4: Implement `sys_history()` and `user/history.c`
+------------------------------------------------------
+Files: `kernel/sysproc.c`, `user/history.c`, (and `user/user.h` if needed)
+
+Kernel side: add a syscall handler `sys_history` in `kernel/sysproc.c`:
+
+```c
+#include "kernel/syscall.h" // for NSYSCALLS
+#include "kernel/defs.h"
+
+int
+sys_history(void)
+{
+  int num;
+  struct syscall_stat *userbuf;
+  if (argint(0, &num) < 0)
+    return -1;
+  if (argptr(1, (void*)&userbuf, sizeof(struct syscall_stat)*NSYSCALLS) < 0)
+    return -1;
+
+  if (num == 0) {
+    // copy all
+    for (int i = 1; i < NSYSCALLS; i++) {
+      struct syscall_stat s;
+      safestrcpy(s.name, syscall_names[i], sizeof(s.name));
+      acquire(&syscall_locks[i]);
+      s.count = syscall_count[i];
+      s.time = syscall_time[i];
+      release(&syscall_locks[i]);
+      if (copyout(myproc()->pagetable, (uint64)(userbuf+i), (char*)&s, sizeof(s)) < 0)
+        return -1;
+    }
+    return 0;
+  } else if (num > 0 && num < NSYSCALLS) {
+    struct syscall_stat s;
+    safestrcpy(s.name, syscall_names[num], sizeof(s.name));
+    acquire(&syscall_locks[num]);
+    s.count = syscall_count[num];
+    s.time = syscall_time[num];
+    release(&syscall_locks[num]);
+    if (copyout(myproc()->pagetable, (uint64)userbuf, (char*)&s, sizeof(s)) < 0)
+      return -1;
+    return 0;
+  }
+  return -1;
+}
+```
+
+Make sure to add the syscall number mapping and the `sys_history` entry into `syscall.c` dispatch table and update `usys.pl` (or `user/usys.S`) so user code can call it.
+
+User program `user/history.c` (simple example):
+
+```c
+#include "kernel/syscall.h"
+#include "user/user.h"
+#include "kernel/defs.h" // struct syscall_stat maybe
+
+int
+main(int argc, char *argv[])
+{
+  int num = 0; // 0 means all
+  if (argc > 1) num = atoi(argv[1]);
+  struct syscall_stat buf[NSYSCALLS];
+  if (num == 0) {
+    if (history(0, buf) < 0) {
+      printf("history syscall failed\n");
+      exit(1);
+    }
+    for (int i = 1; i < NSYSCALLS; i++) {
+      if (buf[i].count || buf[i].time) {
+        printf("%d: syscall: %s, # :%d, time: %d\n", i, buf[i].name, buf[i].count, buf[i].time);
+      }
+    }
+  } else {
+    struct syscall_stat s;
+    if (history(num, &s) < 0) { printf("history failed\n"); exit(1); }
+    printf("%d: syscall: %s, # :%d, time: %d\n", num, s.name, s.count, s.time);
+  }
+  exit(0);
+}
+```
+
+Step 5: Add per-process burst accounting fields and update them in `proc.c`
+---------------------------------------------------------------------------
+File: `kernel/proc.h` (or `proc.c`) — add fields to struct `proc`:
+
+```c
+// in struct proc
+int total_burst_ticks; // sum of burst durations
+int burst_count;       // number of bursts
+int burst_start;       // tick when current burst started
+int time_slices;       // count how many time slices this proc ran
+```
+
+Initialize these in `allocproc()` or `userinit()`.
+
+Update places where a process starts running to record `burst_start = ticks`. When switching out (in `sched()` or just before context switch), compute `ticks - p->burst_start` and accumulate into `total_burst_ticks`, increment `burst_count`, and increment `time_slices` appropriately.
+
+Example: in `scheduler()` or `swtch` path:
+
+```c
+// when about to switch from current process p to scheduler
+int run_ticks = ticks - p->burst_start;
+p->total_burst_ticks += run_ticks;
+p->burst_count++;
+```
+
+Also set `p->burst_start = ticks;` when a process is scheduled to run.
+
+Step 6: Modify scheduler to use denom = 2*c_i + 3
+-------------------------------------------------
+File: `kernel/proc.c`
+
+At each scheduling decision, iterate all RUNNABLE procs and compute:
+
+```c
+int a = 2, b = 3;
+int best = -1;
+int best_denom = INT_MAX;
+for each p in proc table:
+  if (p->state != RUNNABLE) continue;
+  int c_i = (p->burst_count ? (p->total_burst_ticks / p->burst_count) : 0);
+  int denom = a * c_i + b;
+  if (denom < best_denom) { best_denom = denom; best = p_index; }
+// schedule best
+```
+
+This implements the same ranking as maximizing f_i = 1 / (a*c_i + b).
+
+Step 7: Implement `sys_getpinfo()` and `user/getpinfo.c`
+------------------------------------------------------
+Kernel `sys_getpinfo` collects info of all processes and copies to user memory. In `kernel/sysproc.c`:
+
+```c
+int
+sys_getpinfo(void)
+{
+  struct pstat *userbuf;
+  if (argptr(0, (void*)&userbuf, sizeof(struct pstat)*NPROC) < 0)
+    return -1;
+  for (int i = 0; i < NPROC; i++) {
+    struct pstat s;
+    struct proc *p = &procs[i];
+    s.pid = p->pid;
+    s.state = p->state;
+    s.time_slices = p->time_slices;
+    if (copyout(myproc()->pagetable, (uint64)(userbuf+i), (char*)&s, sizeof(s)) < 0)
+      return -1;
+  }
+  return 0;
+}
+```
+
+User `user/getpinfo.c` prints the entries returned by `getpinfo()`.
+
+Step 8: Make prints readable (optional)
+--------------------------------------
+- Make user `printf` flush on newline (we already made `user/printf.c` buffered).
+- Serialize `consolewrite()` in `kernel/console.c` with a writer lock so that `putc` sequences don't interleave.
+
+Step 9: Build and test
+----------------------
+From the repo root:
+
+```pwsh
+make clean
+make -j4
+make qemu
+```
+
+Inside xv6 shell run:
+
+```sh
+# verify bursttest exists
+ls
+# run bursttest
+bursttest
+# check history
+history
+# check getpinfo
+getpinfo
+```
+
+If you get "exec bursttest failed", rebuild `fs.img` (the filesystem image) so the new binary is packaged:
+
+```pwsh
+make fs.img
+# or just run 'make' which also rebuilds fs.img
+```
+
+Appendix: full file list changed
+--------------------------------
+- kernel/syscall.h — NSYSCALLS, syscall numbers
+- kernel/syscall.c — syscall arrays, instrumentation, per-syscall locks, syscallinit
+- kernel/sysproc.c — sys_history(), sys_getpinfo() implementations
+- kernel/proc.c / kernel/proc.h — per-process bookkeeping and scheduler change
+- kernel/console.c — serialize writes (optional)
+- user/history.c — user program for history
+- user/getpinfo.c — user program for getpinfo
+- user/printf.c — line-buffered printf (optional)
+- Makefile — ensure `_history` and `_getpinfo` and `_bursttest` are included in UPROGS
+
+
+If you'd like, I can now:
+- produce exact diffs (patches) for each file I described (I can apply them here), or
+- run `make -j4` and `make qemu` and paste build logs and qemu output.
+
+Tell me which you prefer: apply the changes as patches here, or run build+qemu and show output. I will update the todo list and proceed accordingly.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 # XV6 Assignment — Implementation Report
 
 Date: 2025-10-11
